@@ -1,7 +1,7 @@
 (function (exports) {
   'use strict';
   
-  const APP_VERSION = 'v1.9.6';
+  const APP_VERSION = 'v1.9.7';
   
   exports.APP_VERSION = APP_VERSION;
   if (typeof window !== 'undefined') {

@@ -473,3 +473,215 @@ test('fetchAvailableModels - exposes unsuccessful HTTP responses to the caller',
     global.fetch = originalFetch;
   }
 });
+
+test('completeChat - Anthropic defaults max_tokens to 8192 for modern models and 4096 for legacy Claude 3.0', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const sentMaxTokens = {};
+
+  global.fetch = async (url, options) => {
+    const payload = JSON.parse(options.body);
+    sentMaxTokens[payload.model] = payload.max_tokens;
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1, output_tokens: 1 }
+      })
+    };
+  };
+
+  try {
+    const models = [
+      'claude-haiku-5-5',
+      'claude-3-5-haiku-20241022',
+      'claude-3-7-sonnet-20250219',
+      'claude-3-haiku-20240307',
+      'claude-3-opus-20240229'
+    ];
+    for (const model of models) {
+      await completeChat({ provider: 'anthropic', model, apiKey: 'test' }, [{ role: 'user', content: 'test' }]);
+    }
+
+    assert.strictEqual(sentMaxTokens['claude-haiku-5-5'], 8192);
+    assert.strictEqual(sentMaxTokens['claude-3-5-haiku-20241022'], 8192);
+    assert.strictEqual(sentMaxTokens['claude-3-7-sonnet-20250219'], 8192);
+    assert.strictEqual(sentMaxTokens['claude-3-haiku-20240307'], 4096);
+    assert.strictEqual(sentMaxTokens['claude-3-opus-20240229'], 4096);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('fetchAvailableModels - caches Anthropic max_tokens and caps non-streaming requests at 16384', async () => {
+  const { fetchAvailableModels, completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const sentMaxTokens = {};
+
+  global.fetch = async (url, options) => {
+    if (String(url).endsWith('/models')) {
+      return {
+        ok: true,
+        json: async () => ({
+          data: [
+            { id: 'claude-high', max_tokens: 64000 },
+            { id: 'claude-mid', max_tokens: 8192 },
+            { id: 'claude-low', max_tokens: 4096 }
+          ]
+        })
+      };
+    }
+    const payload = JSON.parse(options.body);
+    sentMaxTokens[payload.model] = payload.max_tokens;
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1, output_tokens: 1 }
+      })
+    };
+  };
+
+  try {
+    const ids = await fetchAvailableModels('anthropic', 'https://api.anthropic.com/v1', 'test');
+    assert.deepStrictEqual(ids, ['claude-high', 'claude-mid', 'claude-low']);
+
+    for (const model of ids) {
+      await completeChat({ provider: 'anthropic', model, apiKey: 'test' }, [{ role: 'user', content: 'test' }]);
+    }
+
+    assert.strictEqual(sentMaxTokens['claude-high'], 16384);
+    assert.strictEqual(sentMaxTokens['claude-mid'], 8192);
+    assert.strictEqual(sentMaxTokens['claude-low'], 4096);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('completeChat - Anthropic retries once on 400 max_tokens error and caches parsed limit', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const attempts = [];
+
+  global.fetch = async (url, options) => {
+    const payload = JSON.parse(options.body);
+    attempts.push(payload.max_tokens);
+    if (payload.max_tokens > 4096) {
+      return {
+        ok: false,
+        status: 400,
+        headers: new Map(),
+        json: async () => ({
+          error: {
+            message: 'max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens for claude-custom-model'
+          }
+        })
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1, output_tokens: 1 }
+      })
+    };
+  };
+
+  try {
+    const config = { provider: 'anthropic', model: 'claude-custom-model', apiKey: 'test' };
+    const first = await completeChat(config, [{ role: 'user', content: 'test' }]);
+    assert.strictEqual(first.text, 'ok');
+    assert.deepStrictEqual(attempts, [8192, 4096]);
+
+    await completeChat(config, [{ role: 'user', content: 'test 2' }]);
+    assert.deepStrictEqual(attempts, [8192, 4096, 4096]);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('completeChat - Anthropic respects explicit maxTokens and does not downgrade on 400', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const attempts = [];
+
+  global.fetch = async (url, options) => {
+    const payload = JSON.parse(options.body);
+    attempts.push(payload.max_tokens);
+    return {
+      ok: false,
+      status: 400,
+      headers: new Map(),
+      json: async () => ({
+        error: {
+          message: 'max_tokens: 12000 > 4096, which is the maximum allowed number of output tokens for claude-custom-model'
+        }
+      })
+    };
+  };
+
+  try {
+    await assert.rejects(
+      completeChat(
+        { provider: 'anthropic', model: 'claude-custom-model', maxTokens: 12000, apiKey: 'test' },
+        [{ role: 'user', content: 'test' }]
+      ),
+      /Anthropic API Error \[400\]/
+    );
+    assert.deepStrictEqual(attempts, [12000]);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('completeChat - Anthropic extended thinking preserves visible-text headroom', async () => {
+  const { fetchAvailableModels, completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const payloads = [];
+
+  global.fetch = async (url, options) => {
+    if (String(url).endsWith('/models')) {
+      return {
+        ok: true,
+        json: async () => ({
+          data: [{ id: 'claude-high-think', max_tokens: 64000 }]
+        })
+      };
+    }
+    payloads.push(JSON.parse(options.body));
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1, output_tokens: 1 }
+      })
+    };
+  };
+
+  try {
+    await completeChat(
+      { provider: 'anthropic', model: 'claude-unknown-think', enableReasoning: true, reasoningBudget: 1024, apiKey: 'test' },
+      [{ role: 'user', content: 'test' }]
+    );
+    await completeChat(
+      { provider: 'anthropic', model: 'claude-unknown-think', enableReasoning: true, reasoningBudget: 8192, apiKey: 'test' },
+      [{ role: 'user', content: 'test' }]
+    );
+    await fetchAvailableModels('anthropic', 'https://api.anthropic.com/v1', 'test');
+    await completeChat(
+      { provider: 'anthropic', model: 'claude-high-think', enableReasoning: true, reasoningBudget: 1024, apiKey: 'test' },
+      [{ role: 'user', content: 'test' }]
+    );
+
+    assert.strictEqual(payloads[0].max_tokens, 8192);
+    assert.strictEqual(payloads[1].max_tokens, 12288);
+    assert.strictEqual(payloads[2].max_tokens, 16384);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});

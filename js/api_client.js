@@ -47,6 +47,112 @@
     }
   };
 
+  const ANTHROPIC_DEFAULT_MAX_TOKENS = 8192;
+  const ANTHROPIC_LEGACY_CLAUDE3_MAX_TOKENS = 4096;
+  const ANTHROPIC_NON_STREAMING_MAX_TOKENS_CAP = 16384;
+  const ANTHROPIC_MIN_REASONING_TEXT_HEADROOM = 1024;
+  const anthropicModelMaxTokensCache = new Map();
+
+  function normalizeAnthropicBaseUrl(baseUrl) {
+    return (baseUrl || PROVIDER_DEFAULTS.anthropic.baseUrl).replace(/\/+$/, "");
+  }
+
+  function anthropicModelCacheKey(baseUrl, modelId) {
+    return `${normalizeAnthropicBaseUrl(baseUrl)}::${String(modelId || "").trim()}`;
+  }
+
+  function cacheAnthropicModelLimits(baseUrl, models) {
+    if (!Array.isArray(models)) return;
+    for (const m of models) {
+      if (!m || typeof m !== 'object') continue;
+      const id = (typeof m.id === 'string' ? m.id : (typeof m.name === 'string' ? m.name : '')).trim();
+      const limit = Number(m.max_tokens ?? m.max_output_tokens ?? m.output_token_limit);
+      if (id && Number.isInteger(limit) && limit > 0) {
+        anthropicModelMaxTokensCache.set(anthropicModelCacheKey(baseUrl, id), limit);
+      }
+    }
+  }
+
+  function clearAnthropicModelLimitsCache() {
+    anthropicModelMaxTokensCache.clear();
+  }
+
+  function isLegacyClaude3Model(modelId) {
+    return /^claude-3-(?:haiku|sonnet|opus)(?:-\d{8}|-latest)?$/i.test(String(modelId || "").trim());
+  }
+
+  function hasExplicitMaxTokens(config) {
+    return config.maxTokens !== undefined
+      && config.maxTokens !== null
+      && config.maxTokens !== ''
+      && Number.isFinite(Number(config.maxTokens))
+      && Number(config.maxTokens) > 0;
+  }
+
+  function resolveAnthropicMaxTokens(config, baseUrl) {
+    const modelId = config.model || PROVIDER_DEFAULTS.anthropic.defaultModel || "claude-3-5-sonnet-20241022";
+    const enableReasoning = config.enableReasoning === true;
+    const budgetTokens = (enableReasoning && config.reasoningBudget && Number(config.reasoningBudget) > 0)
+      ? Math.floor(Number(config.reasoningBudget))
+      : 1024;
+
+    if (hasExplicitMaxTokens(config)) {
+      const explicitMax = Math.floor(Number(config.maxTokens));
+      return enableReasoning ? Math.max(explicitMax, budgetTokens + ANTHROPIC_MIN_REASONING_TEXT_HEADROOM) : explicitMax;
+    }
+
+    const cachedLimit = anthropicModelMaxTokensCache.get(anthropicModelCacheKey(baseUrl, modelId)) || null;
+    const modelLimit = cachedLimit || (isLegacyClaude3Model(modelId) ? ANTHROPIC_LEGACY_CLAUDE3_MAX_TOKENS : null);
+
+    if (!enableReasoning) {
+      return modelLimit !== null
+        ? Math.min(modelLimit, ANTHROPIC_NON_STREAMING_MAX_TOKENS_CAP)
+        : ANTHROPIC_DEFAULT_MAX_TOKENS;
+    }
+
+    if (modelLimit !== null) {
+      if (modelLimit <= budgetTokens) {
+        return budgetTokens + ANTHROPIC_MIN_REASONING_TEXT_HEADROOM;
+      }
+      return Math.min(modelLimit, Math.max(ANTHROPIC_NON_STREAMING_MAX_TOKENS_CAP, budgetTokens + 2048));
+    }
+
+    return Math.max(
+      ANTHROPIC_DEFAULT_MAX_TOKENS,
+      Math.min(budgetTokens + 4096, ANTHROPIC_NON_STREAMING_MAX_TOKENS_CAP),
+      budgetTokens + 2048
+    );
+  }
+
+  function parseAnthropicMaxTokensFallback(errorText, attemptedMaxTokens) {
+    if (typeof errorText !== 'string' || !/max_tokens/i.test(errorText)) {
+      return null;
+    }
+
+    const patterns = [
+      /max_tokens\b[^0-9]*\d+\s*>\s*(\d+)/i,
+      /maximum(?:\s+allowed)?(?:\s+number\s+of)?(?:\s+output)?\s+tokens[^0-9]+(\d+)/i,
+      /(\d+)\s+is\s+the\s+maximum(?:\s+allowed)?(?:\s+number\s+of)?(?:\s+output)?\s+tokens/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = errorText.match(pattern);
+      if (match) {
+        const limit = parseInt(match[1], 10);
+        if (Number.isInteger(limit) && limit > 0 && limit < attemptedMaxTokens) {
+          return limit;
+        }
+      }
+    }
+
+    if (/(?:maximum|exceed|too\s+large|less\s+than|at\s+most|<=)/i.test(errorText)
+      && attemptedMaxTokens > ANTHROPIC_LEGACY_CLAUDE3_MAX_TOKENS) {
+      return ANTHROPIC_LEGACY_CLAUDE3_MAX_TOKENS;
+    }
+
+    return null;
+  }
+
   /**
    * Helper function to delay execution with cancellation support.
    */
@@ -263,8 +369,10 @@
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.data)) {
+          if (provider === 'anthropic') cacheAnthropicModelLimits(cleanBase, data.data);
           return data.data.map(m => m.id);
         } else if (Array.isArray(data.models)) {
+          if (provider === 'anthropic') cacheAnthropicModelLimits(cleanBase, data.models);
           return data.models.map(m => m.id || m.name);
         }
       }
@@ -581,11 +689,11 @@
       }
     }
 
-    const budgetTokens = (config.enableReasoning === true && config.reasoningBudget) ? Number(config.reasoningBudget) : 1024;
+    const budgetTokens = (config.enableReasoning === true && config.reasoningBudget && Number(config.reasoningBudget) > 0)
+      ? Math.floor(Number(config.reasoningBudget))
+      : 1024;
     // Anthropic API strictly requires max_tokens > budget_tokens when thinking is enabled
-    const maxTokens = config.enableReasoning === true
-      ? Math.max(budgetTokens + 2048, 4096)
-      : (config.maxTokens || 2048);
+    const maxTokens = resolveAnthropicMaxTokens(config, baseUrl);
 
     const payload = {
       model: config.model || PROVIDER_DEFAULTS.anthropic.defaultModel || "claude-3-5-sonnet-20241022",
@@ -610,7 +718,16 @@
       };
     }
 
-    const response = await fetch(endpoint, {
+    const readAnthropicErrorText = async (res) => {
+      try {
+        const errJson = await res.json();
+        return errJson.error?.message || errJson.message || JSON.stringify(errJson);
+      } catch (e) {
+        return await res.text();
+      }
+    };
+
+    let response = await fetch(endpoint, {
       method: "POST",
       headers: headers,
       body: JSON.stringify(payload),
@@ -618,18 +735,43 @@
     });
 
     if (!response.ok) {
-      let errorText = "";
-      try {
-        const errJson = await response.json();
-        errorText = errJson.error?.message || errJson.message || JSON.stringify(errJson);
-      } catch (e) {
-        errorText = await response.text();
-      }
+      const errorText = await readAnthropicErrorText(response);
 
-      const err = new Error(`Anthropic API Error [${response.status}]: ${errorText}`);
-      err.status = response.status;
-      err.responseHeaders = response.headers;
-      throw err;
+      if (response.status === 400 && !hasExplicitMaxTokens(config)) {
+        const fallbackMax = parseAnthropicMaxTokensFallback(errorText, payload.max_tokens);
+        if (fallbackMax && (config.enableReasoning !== true || fallbackMax > budgetTokens)) {
+          anthropicModelMaxTokensCache.set(anthropicModelCacheKey(baseUrl, payload.model), fallbackMax);
+          if (signal && signal.aborted) {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          payload.max_tokens = fallbackMax;
+          response = await fetch(endpoint, {
+            method: "POST",
+            headers: headers,
+            body: JSON.stringify(payload),
+            signal
+          });
+          if (!response.ok) {
+            const retryErrorText = await readAnthropicErrorText(response);
+            const retryErr = new Error(`Anthropic API Error [${response.status}]: ${retryErrorText}`);
+            retryErr.status = response.status;
+            retryErr.responseHeaders = response.headers;
+            throw retryErr;
+          }
+        } else {
+          const err = new Error(`Anthropic API Error [${response.status}]: ${errorText}`);
+          err.status = response.status;
+          err.responseHeaders = response.headers;
+          throw err;
+        }
+      } else {
+        const err = new Error(`Anthropic API Error [${response.status}]: ${errorText}`);
+        err.status = response.status;
+        err.responseHeaders = response.headers;
+        throw err;
+      }
     }
 
     const data = await response.json();
@@ -678,4 +820,6 @@
   exports.fibonacciRetryDelayMs = fibonacciRetryDelayMs;
   exports.isTransientNetworkError = isTransientNetworkError;
   exports.delay = delay;
+  exports.resolveAnthropicMaxTokens = resolveAnthropicMaxTokens;
+  exports.clearAnthropicModelLimitsCache = clearAnthropicModelLimitsCache;
 })(typeof exports !== 'undefined' ? exports : (window.ApiClient = {}));
