@@ -685,3 +685,257 @@ test('completeChat - Anthropic extended thinking preserves visible-text headroom
     clearAnthropicModelLimitsCache();
   }
 });
+
+test('completeChat - Anthropic reads output_tokens_details.thinking_tokens and ignores empty thinking blocks', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  let callIndex = 0;
+
+  global.fetch = async () => {
+    callIndex++;
+    if (callIndex === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          content: [
+            { type: 'thinking', thinking: '', signature: 'sig-1' },
+            { type: 'text', text: '4' }
+          ],
+          usage: {
+            input_tokens: 100,
+            output_tokens: 250,
+            output_tokens_details: { thinking_tokens: 199 }
+          }
+        })
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        content: [
+          { type: 'thinking', thinking: 'Brief summary.' },
+          { type: 'text', text: '5' }
+        ],
+        usage: {
+          input_tokens: 50,
+          output_tokens: 60,
+          thinking_tokens: 30
+        }
+      })
+    };
+  };
+
+  try {
+    const first = await completeChat(
+      { provider: 'anthropic', model: 'claude-haiku-5-5', apiKey: 'test' },
+      [{ role: 'user', content: 'test' }]
+    );
+    assert.strictEqual(first.text, '4');
+    assert.strictEqual(first.reasoning, '');
+    assert.strictEqual(first.tokenUsage.reasoningTokens, 199);
+
+    const second = await completeChat(
+      { provider: 'anthropic', model: 'claude-haiku-4-5-20251001', apiKey: 'test' },
+      [{ role: 'user', content: 'test' }]
+    );
+    assert.strictEqual(second.text, '5');
+    assert.strictEqual(second.reasoning, 'Brief summary.');
+    assert.strictEqual(second.tokenUsage.reasoningTokens, 30);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('completeChat - Anthropic uses adaptive thinking for Claude 4.6+/5.x and enabled budget_tokens for earlier models', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const payloads = {};
+
+  global.fetch = async (url, options) => {
+    const payload = JSON.parse(options.body);
+    payloads[payload.model] = payload;
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: '4' }],
+        usage: { input_tokens: 10, output_tokens: 5 }
+      })
+    };
+  };
+
+  try {
+    for (const model of [
+      'claude-haiku-5-5',
+      'claude-sonnet-5-6',
+      'claude-sonnet-4-6',
+      'claude-haiku-4-5-20251001',
+      'claude-3-7-sonnet-20250219'
+    ]) {
+      await completeChat(
+        {
+          provider: 'anthropic',
+          model,
+          enableReasoning: true,
+          reasoningBudget: 1024,
+          reasoningEffort: 'high',
+          apiKey: 'test'
+        },
+        [{ role: 'user', content: 'test' }]
+      );
+    }
+
+    for (const adaptiveModel of ['claude-haiku-5-5', 'claude-sonnet-5-6', 'claude-sonnet-4-6']) {
+      assert.deepStrictEqual(payloads[adaptiveModel].thinking, { type: 'adaptive', display: 'summarized' });
+      assert.deepStrictEqual(payloads[adaptiveModel].output_config, { effort: 'high' });
+    }
+
+    for (const legacyModel of ['claude-haiku-4-5-20251001', 'claude-3-7-sonnet-20250219']) {
+      assert.deepStrictEqual(payloads[legacyModel].thinking, { type: 'enabled', budget_tokens: 1024 });
+      assert.strictEqual(payloads[legacyModel].output_config, undefined);
+    }
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('fetchAvailableModels - caches Anthropic thinking and effort capabilities and downgrades unsupported xhigh', async () => {
+  const { fetchAvailableModels, completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const payloads = {};
+
+  global.fetch = async (url, options) => {
+    if (String(url).endsWith('/models')) {
+      return {
+        ok: true,
+        json: async () => ({
+          data: [
+            {
+              id: 'claude-cap-adaptive',
+              max_tokens: 64000,
+              capabilities: {
+                thinking: { types: { enabled: { supported: false }, adaptive: { supported: true } } },
+                effort: {
+                  supported: true,
+                  low: { supported: true },
+                  medium: { supported: true },
+                  high: { supported: true },
+                  xhigh: { supported: false },
+                  max: { supported: true }
+                }
+              }
+            },
+            {
+              id: 'claude-cap-enabled',
+              max_tokens: 32000,
+              capabilities: {
+                thinking: { types: { enabled: { supported: true }, adaptive: { supported: false } } },
+                effort: { supported: false }
+              }
+            }
+          ]
+        })
+      };
+    }
+    const payload = JSON.parse(options.body);
+    payloads[payload.model] = payload;
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'text', text: '4' }],
+        usage: { input_tokens: 10, output_tokens: 5 }
+      })
+    };
+  };
+
+  try {
+    await fetchAvailableModels('anthropic', 'https://api.anthropic.com/v1', 'test');
+    await completeChat(
+      {
+        provider: 'anthropic',
+        model: 'claude-cap-adaptive',
+        enableReasoning: true,
+        reasoningEffort: 'xhigh',
+        apiKey: 'test'
+      },
+      [{ role: 'user', content: 'test' }]
+    );
+    await completeChat(
+      {
+        provider: 'anthropic',
+        model: 'claude-cap-enabled',
+        enableReasoning: true,
+        reasoningBudget: 1024,
+        reasoningEffort: 'high',
+        apiKey: 'test'
+      },
+      [{ role: 'user', content: 'test' }]
+    );
+
+    assert.deepStrictEqual(payloads['claude-cap-adaptive'].thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepStrictEqual(payloads['claude-cap-adaptive'].output_config, { effort: 'high' });
+    assert.deepStrictEqual(payloads['claude-cap-enabled'].thinking, { type: 'enabled', budget_tokens: 1024 });
+    assert.strictEqual(payloads['claude-cap-enabled'].output_config, undefined);
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});
+
+test('completeChat - Anthropic retries once with adaptive thinking on 400 enabled-not-supported and caches mode', async () => {
+  const { completeChat, clearAnthropicModelLimitsCache } = require('../api_client.js');
+  const originalFetch = global.fetch;
+  const attempts = [];
+
+  global.fetch = async (url, options) => {
+    const payload = JSON.parse(options.body);
+    attempts.push({ thinking: payload.thinking, output_config: payload.output_config });
+    if (payload.thinking?.type === 'enabled') {
+      return {
+        ok: false,
+        status: 400,
+        headers: new Map(),
+        json: async () => ({
+          error: {
+            message: '"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.'
+          }
+        })
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        content: [{ type: 'thinking', thinking: 'Adaptive summary' }, { type: 'text', text: '5' }],
+        usage: { input_tokens: 12, output_tokens: 20, output_tokens_details: { thinking_tokens: 15 } }
+      })
+    };
+  };
+
+  try {
+    const config = {
+      provider: 'anthropic',
+      model: 'claude-custom-adaptive',
+      enableReasoning: true,
+      reasoningBudget: 1024,
+      reasoningEffort: 'low',
+      apiKey: 'test'
+    };
+    const first = await completeChat(config, [{ role: 'user', content: 'test' }]);
+    assert.strictEqual(first.text, '5');
+    assert.strictEqual(first.reasoning, 'Adaptive summary');
+    assert.strictEqual(first.tokenUsage.reasoningTokens, 15);
+    assert.strictEqual(attempts.length, 2);
+    assert.deepStrictEqual(attempts[0].thinking, { type: 'enabled', budget_tokens: 1024 });
+    assert.deepStrictEqual(attempts[1].thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepStrictEqual(attempts[1].output_config, { effort: 'low' });
+
+    await completeChat(config, [{ role: 'user', content: 'test 2' }]);
+    assert.strictEqual(attempts.length, 3);
+    assert.deepStrictEqual(attempts[2].thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepStrictEqual(attempts[2].output_config, { effort: 'low' });
+  } finally {
+    global.fetch = originalFetch;
+    clearAnthropicModelLimitsCache();
+  }
+});

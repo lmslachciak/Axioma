@@ -51,7 +51,9 @@
   const ANTHROPIC_LEGACY_CLAUDE3_MAX_TOKENS = 4096;
   const ANTHROPIC_NON_STREAMING_MAX_TOKENS_CAP = 16384;
   const ANTHROPIC_MIN_REASONING_TEXT_HEADROOM = 1024;
+  const ANTHROPIC_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
   const anthropicModelMaxTokensCache = new Map();
+  const anthropicModelCapabilitiesCache = new Map();
 
   function normalizeAnthropicBaseUrl(baseUrl) {
     return (baseUrl || PROVIDER_DEFAULTS.anthropic.baseUrl).replace(/\/+$/, "");
@@ -61,20 +63,102 @@
     return `${normalizeAnthropicBaseUrl(baseUrl)}::${String(modelId || "").trim()}`;
   }
 
+  function cacheAnthropicModelCapabilities(cacheKey, capabilities) {
+    if (!capabilities || typeof capabilities !== 'object') return;
+    const thinkingTypes = capabilities.thinking?.types;
+    const effort = capabilities.effort;
+    const entry = {};
+
+    if (typeof thinkingTypes?.enabled?.supported === 'boolean') {
+      entry.supportsEnabledThinking = thinkingTypes.enabled.supported;
+    }
+    if (typeof thinkingTypes?.adaptive?.supported === 'boolean') {
+      entry.supportsAdaptiveThinking = thinkingTypes.adaptive.supported;
+    }
+    if (typeof effort?.supported === 'boolean') {
+      entry.supportsEffort = effort.supported;
+    }
+    if (effort && typeof effort === 'object') {
+      const supportedEfforts = ANTHROPIC_EFFORT_LEVELS.filter(level => effort[level]?.supported === true);
+      if (supportedEfforts.length > 0) {
+        entry.supportedEfforts = supportedEfforts;
+      }
+    }
+
+    if (Object.keys(entry).length > 0) {
+      anthropicModelCapabilitiesCache.set(cacheKey, entry);
+    }
+  }
+
   function cacheAnthropicModelLimits(baseUrl, models) {
     if (!Array.isArray(models)) return;
     for (const m of models) {
       if (!m || typeof m !== 'object') continue;
       const id = (typeof m.id === 'string' ? m.id : (typeof m.name === 'string' ? m.name : '')).trim();
+      if (!id) continue;
+      const cacheKey = anthropicModelCacheKey(baseUrl, id);
       const limit = Number(m.max_tokens ?? m.max_output_tokens ?? m.output_token_limit);
-      if (id && Number.isInteger(limit) && limit > 0) {
-        anthropicModelMaxTokensCache.set(anthropicModelCacheKey(baseUrl, id), limit);
+      if (Number.isInteger(limit) && limit > 0) {
+        anthropicModelMaxTokensCache.set(cacheKey, limit);
+      }
+      if (m.capabilities && typeof m.capabilities === 'object') {
+        cacheAnthropicModelCapabilities(cacheKey, m.capabilities);
       }
     }
   }
 
   function clearAnthropicModelLimitsCache() {
     anthropicModelMaxTokensCache.clear();
+    anthropicModelCapabilitiesCache.clear();
+  }
+
+  function isAdaptiveAnthropicModelId(modelId) {
+    const id = String(modelId || "").trim();
+    return /^claude-(?:sonnet|opus)-4-6\b/i.test(id)
+      || /^claude-[a-z0-9-]+-4-(?:[7-9]|\d{2,})\b/i.test(id)
+      || /^claude-(?:[a-z]+-)+(?:[5-9]|\d{2,})(?:[-.]|$)/i.test(id);
+  }
+
+  function resolveAnthropicThinkingMode(modelId, baseUrl) {
+    const caps = anthropicModelCapabilitiesCache.get(anthropicModelCacheKey(baseUrl, modelId));
+    if (caps?.supportsAdaptiveThinking === true) return 'adaptive';
+    if (caps?.supportsEnabledThinking === true && caps?.supportsAdaptiveThinking === false) return 'enabled';
+    return isAdaptiveAnthropicModelId(modelId) ? 'adaptive' : 'enabled';
+  }
+
+  function resolveAnthropicEffort(reasoningEffort, caps) {
+    if (caps && caps.supportsEffort === false) return null;
+    const requested = typeof reasoningEffort === 'string' && ANTHROPIC_EFFORT_LEVELS.includes(reasoningEffort.toLowerCase())
+      ? reasoningEffort.toLowerCase()
+      : 'medium';
+    if (Array.isArray(caps?.supportedEfforts) && caps.supportedEfforts.length > 0 && !caps.supportedEfforts.includes(requested)) {
+      if ((requested === 'xhigh' || requested === 'max') && caps.supportedEfforts.includes('high')) {
+        return 'high';
+      }
+      return caps.supportedEfforts.includes('medium') ? 'medium' : caps.supportedEfforts[0];
+    }
+    return requested;
+  }
+
+  function applyAnthropicThinkingConfig(payload, mode, budgetTokens, reasoningEffort, caps) {
+    if (mode === 'adaptive') {
+      payload.thinking = {
+        type: "adaptive",
+        display: "summarized"
+      };
+      const effort = resolveAnthropicEffort(reasoningEffort, caps);
+      if (effort) {
+        payload.output_config = { effort };
+      } else {
+        delete payload.output_config;
+      }
+    } else {
+      payload.thinking = {
+        type: "enabled",
+        budget_tokens: budgetTokens
+      };
+      delete payload.output_config;
+    }
   }
 
   function isLegacyClaude3Model(modelId) {
@@ -711,11 +795,11 @@
       }
     }
 
+    const cacheKey = anthropicModelCacheKey(baseUrl, payload.model);
     if (config.enableReasoning === true) {
-      payload.thinking = {
-        type: "enabled",
-        budget_tokens: budgetTokens
-      };
+      const thinkingMode = resolveAnthropicThinkingMode(payload.model, baseUrl);
+      const caps = anthropicModelCapabilitiesCache.get(cacheKey);
+      applyAnthropicThinkingConfig(payload, thinkingMode, budgetTokens, config.reasoningEffort, caps);
     }
 
     const readAnthropicErrorText = async (res) => {
@@ -724,6 +808,14 @@
         return errJson.error?.message || errJson.message || JSON.stringify(errJson);
       } catch (e) {
         return await res.text();
+      }
+    };
+
+    const throwIfAborted = () => {
+      if (signal && signal.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
       }
     };
 
@@ -736,35 +828,61 @@
 
     if (!response.ok) {
       const errorText = await readAnthropicErrorText(response);
+      let shouldRetry = false;
 
-      if (response.status === 400 && !hasExplicitMaxTokens(config)) {
-        const fallbackMax = parseAnthropicMaxTokensFallback(errorText, payload.max_tokens);
-        if (fallbackMax && (config.enableReasoning !== true || fallbackMax > budgetTokens)) {
-          anthropicModelMaxTokensCache.set(anthropicModelCacheKey(baseUrl, payload.model), fallbackMax);
-          if (signal && signal.aborted) {
-            const abortErr = new Error('The operation was aborted.');
-            abortErr.name = 'AbortError';
-            throw abortErr;
+      if (response.status === 400) {
+        const caps = anthropicModelCapabilitiesCache.get(cacheKey);
+        // Case A: Thinking-mode mismatch when reasoning is enabled
+        if (config.enableReasoning === true
+          && payload.thinking?.type === 'enabled'
+          && /thinking\.type\.enabled.*not\s+supported|use\s+"?thinking\.type\.adaptive"?/i.test(errorText)) {
+          const updatedCaps = {
+            ...(caps || {}),
+            supportsEnabledThinking: false,
+            supportsAdaptiveThinking: true,
+            supportsEffort: caps?.supportsEffort ?? true
+          };
+          anthropicModelCapabilitiesCache.set(cacheKey, updatedCaps);
+          applyAnthropicThinkingConfig(payload, 'adaptive', budgetTokens, config.reasoningEffort, updatedCaps);
+          shouldRetry = true;
+        } else if (config.enableReasoning === true
+          && payload.thinking?.type === 'adaptive'
+          && /thinking\.type\.adaptive.*not\s+supported/i.test(errorText)) {
+          const updatedCaps = {
+            ...(caps || {}),
+            supportsAdaptiveThinking: false,
+            supportsEnabledThinking: true,
+            supportsEffort: false
+          };
+          anthropicModelCapabilitiesCache.set(cacheKey, updatedCaps);
+          applyAnthropicThinkingConfig(payload, 'enabled', budgetTokens, config.reasoningEffort, updatedCaps);
+          payload.max_tokens = Math.max(payload.max_tokens, budgetTokens + ANTHROPIC_MIN_REASONING_TEXT_HEADROOM);
+          shouldRetry = true;
+        } else if (!hasExplicitMaxTokens(config)) {
+          // Case B: Existing max_tokens fallback
+          const fallbackMax = parseAnthropicMaxTokensFallback(errorText, payload.max_tokens);
+          if (fallbackMax && (payload.thinking?.type !== 'enabled' || fallbackMax > budgetTokens)) {
+            anthropicModelMaxTokensCache.set(cacheKey, fallbackMax);
+            payload.max_tokens = fallbackMax;
+            shouldRetry = true;
           }
-          payload.max_tokens = fallbackMax;
-          response = await fetch(endpoint, {
-            method: "POST",
-            headers: headers,
-            body: JSON.stringify(payload),
-            signal
-          });
-          if (!response.ok) {
-            const retryErrorText = await readAnthropicErrorText(response);
-            const retryErr = new Error(`Anthropic API Error [${response.status}]: ${retryErrorText}`);
-            retryErr.status = response.status;
-            retryErr.responseHeaders = response.headers;
-            throw retryErr;
-          }
-        } else {
-          const err = new Error(`Anthropic API Error [${response.status}]: ${errorText}`);
-          err.status = response.status;
-          err.responseHeaders = response.headers;
-          throw err;
+        }
+      }
+
+      if (shouldRetry) {
+        throwIfAborted();
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify(payload),
+          signal
+        });
+        if (!response.ok) {
+          const retryErrorText = await readAnthropicErrorText(response);
+          const retryErr = new Error(`Anthropic API Error [${response.status}]: ${retryErrorText}`);
+          retryErr.status = response.status;
+          retryErr.responseHeaders = response.headers;
+          throw retryErr;
         }
       } else {
         const err = new Error(`Anthropic API Error [${response.status}]: ${errorText}`);
@@ -780,7 +898,7 @@
 
     if (Array.isArray(data.content)) {
       for (const block of data.content) {
-        if (block.type === "thinking") {
+        if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > 0) {
           reasoning += block.thinking + "\n";
         } else if (block.type === "text") {
           text += block.text;
@@ -793,7 +911,7 @@
     const usage = data.usage || {};
     const promptTokens = usage.input_tokens || 0;
     const completionTokens = usage.output_tokens || 0;
-    const reasoningTokens = usage.thinking_tokens || 0;
+    const reasoningTokens = usage.output_tokens_details?.thinking_tokens ?? usage.thinking_tokens ?? 0;
 
     const actualModel = data.model || config.model || "";
     const systemFingerprint = null;

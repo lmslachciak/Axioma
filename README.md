@@ -70,7 +70,11 @@ static hosting, or any HTTP server.
   A leading rating joined to a capitalized sentence (such as `4It looks...`) is
   recognized; conversational “like me to rate” is not treated as the “Like me” label.
 - **Reasoning support** — extracts and stores thinking traces (thinking tags,
-  Gemini 3.x thoughts) with a configurable thinking budget.
+  Gemini 3.x thoughts, and Anthropic summarized thinking) with a configurable
+  thinking budget. Anthropic requests use adaptive thinking
+  (`thinking.type: "adaptive"` with `output_config.effort`) on Claude 4.6+ and
+  5.x models, retain `budget_tokens` mode on earlier extended-thinking models,
+  and record `output_tokens_details.thinking_tokens`.
 - **Reproducibility controls** — temperature, seed, fixed or randomized item order.
 - **Context interventions** — supply a donor-answer prefix or replace selected
   answers in sequential conversation history, with separate records of actual
