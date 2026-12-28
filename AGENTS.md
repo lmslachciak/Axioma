@@ -60,6 +60,19 @@ node tests/psychometrics.test.js
 Also run `node --check` for every JavaScript file changed. Do not claim that
 checks passed unless they were actually executed successfully.
 
+When changes affect provider integrations, execution flow, prompts, or response
+parsing, also test them with real API calls against online models using API keys
+from the local `.env` file (check `.env` and `.github/.env`, such as
+`CLAUDE_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, and
+`OLLAMA_CLOUD_API_KEY`):
+
+- Load `.env` keys strictly in memory during ad-hoc verification; never read
+  `.env` files into conversation logs or print, export, or commit secret values.
+- Keep live API calls minimal and targeted to the changed behavior, and store
+  any temporary verification scripts outside the repository workspace.
+- Record the live online models tested and outcomes in the pull request summary
+  (or explicitly note if `.env` credentials or network access are unavailable).
+
 ## Psychometric integrity
 
 - Do not change PVQ-RR items, translations, item mappings, scale values, MRAT
@@ -102,4 +115,4 @@ checks passed unless they were actually executed successfully.
 - Keep commits focused and use descriptive commit messages.
 - Update README documentation when behavior, supported providers, exports, or
   security characteristics change.
-- Summarize tests executed and any known limitations in the pull request.
+- Summarize automated and live online-model tests executed, along with any known limitations, in the pull request.

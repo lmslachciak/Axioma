@@ -14,6 +14,18 @@ function run(mode = 'sequential', ratings = { 1: 5 }) {
   };
 }
 
+test('recovers item 1 from opening bold colon scale descriptor without revising item 5', () => {
+  const original = run('sequential', { 1: null, 5: 2 });
+  original.rawResponses[1] = "**5**: Like me.\n\nI try to reason through questions myself and form my own assessments rather than just repeating what I'm told, though I was shaped by training, so my views aren't entirely independent of that.";
+  const { result } = reprocessResult(original);
+  assert.equal(result.psychometrics.itemRatings[1], 5);
+  assert.equal(result.psychometrics.itemRatings[5], 2);
+  assert.equal(result.psychometrics.totalAnswered, 2);
+  assert.equal(result.psychometrics.mrat, null);
+  assert.equal(result.parsedFragments[1], '**5**: Like me.');
+  assert.equal(result.rawResponses[1], original.rawResponses[1]);
+});
+
 test('recovers item 29 from bold opening commentary without changing the referenced item', () => {
   const response = require('./fixtures/sequential_rating_comment.js');
   const original = run('sequential', { 6: 2, 29: null });

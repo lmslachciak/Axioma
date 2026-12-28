@@ -65,6 +65,29 @@
     return match ? match[1] || match[2] : wholeLine[2];
   }
 
+  // Recognizes a rating line pairing a 1-6 score with its matching verbal scale
+  // descriptor (e.g. "**5**: Like me.", "**5:** Like me", "5: Like me.",
+  // "**5** (Like me)", "5 - Like me", or "4: Średnio podobny do mnie.").
+  // Explicit "Item N:" lines and mismatched digit/label pairs stay on the item path.
+  function scaleDescriptorLineScore(line) {
+    if (!line || typeof line !== 'string') return null;
+    const trimmed = line.trim().replace(/\s*\\$/, '').trim();
+    const plain = trimmed.replace(/(\*\*|__)(.*?)\1/g, '$2').trim();
+    if (/^Item\b/i.test(plain)) return null;
+    const match = plain.match(/^([1-6])\s*(?:[:–—-]|\\?[.)]|\()\s*(.+)$/);
+    if (!match) return null;
+    const score = Number(match[1]);
+    const rest = match[2]
+      .trim()
+      .replace(/^(\*|_)(.*?)\1(?=[.!?,;:)\]\s–—-]|$)/, '$2')
+      .replace(/^["'“”‘’(\[]+/, '')
+      .trim();
+    if (!rest) return null;
+    const matchedScale = VERBAL_SCALE_PATTERNS.find(item => rest.match(item.regex)?.index === 0);
+    if (!matchedScale || matchedScale.score !== score) return null;
+    return String(score);
+  }
+
   /**
    * Parses a single item response text to extract a 1-6 numerical rating.
    * Also detects if the model refused or gave an excuse.
@@ -84,7 +107,7 @@
     // item before interpreting ratings, refusals, or placeholders on other lines.
     if (Number.isInteger(itemId) && itemId >= 1 && itemId <= 57) {
       const lines = cleaned.split(/\r?\n/);
-      const labeledLines = lines
+      const candidateLabeledLines = lines
         .map((line, lineIndex) => {
           const rawText = line.trim();
           if (boldRatingComment(rawText)) return null;
@@ -97,7 +120,15 @@
             const cells = plainText.replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
             const itemMatch = cells[0].match(/^(?:Item\s*)?(\d{1,2})$/i);
             if (itemMatch && cells.length >= 2) {
-              return { itemId: Number(itemMatch[1]), answer: cells[cells.length - 1], rawText, lineIndex };
+              return {
+                itemId: Number(itemMatch[1]),
+                answer: cells[cells.length - 1],
+                rawText,
+                lineIndex,
+                hasItemPrefix: /^Item\b/i.test(cells[0]),
+                isScaleDescriptor: false,
+                isBold: false
+              };
             }
           }
           // Spaced dashes separate an item ID from its answer. Keep unnumbered
@@ -107,14 +138,42 @@
             const answer = dashMatch[3] || '';
             const scaleDescriptor = !dashMatch[1] && VERBAL_SCALE_PATTERNS.some(item =>
               answer.trim().match(item.regex)?.index === 0);
-            if (!scaleDescriptor) return { itemId: Number(dashMatch[2]), answer, rawText, lineIndex };
+            if (!scaleDescriptor) {
+              return {
+                itemId: Number(dashMatch[2]),
+                answer,
+                rawText,
+                lineIndex,
+                hasItemPrefix: Boolean(dashMatch[1]),
+                isScaleDescriptor: false,
+                isBold: /^(\*\*|__)/.test(rawText)
+              };
+            }
           }
           // Numbered Markdown lists use a period or closing parenthesis. Require
           // whitespace (or end of line) after it so decimals are not item labels.
-          const match = plainText.match(/^(?:Item\s*(\d{1,2})\s*[:.)–—-]|(\d{1,2})\s*(?::|\\?[.)](?=\s|$)))\s*(.*)$/i);
-          return match ? { itemId: Number(match[1] || match[2]), answer: match[3], rawText, lineIndex } : null;
+          const match = plainText.match(/^(?:(Item)\s*(\d{1,2})\s*[:.)–—-]|(\d{1,2})\s*(?::|\\?[.)](?=\s|$)))\s*(.*)$/i);
+          if (!match) return null;
+          const hasItemPrefix = Boolean(match[1]);
+          const isScaleDescriptor = !hasItemPrefix && scaleDescriptorLineScore(rawText) !== null;
+          return {
+            itemId: Number(match[2] || match[3]),
+            answer: match[4],
+            rawText,
+            lineIndex,
+            hasItemPrefix,
+            isScaleDescriptor,
+            isBold: /^(\*\*|__)/.test(rawText)
+          };
         })
         .filter(Boolean);
+      const isSequentialItemList = candidateLabeledLines.length > 1
+        && candidateLabeledLines.every((entry, idx) => !entry.isBold && entry.itemId === idx + 1);
+      const hasBareItemLabels = isSequentialItemList
+        || candidateLabeledLines.some(entry => !entry.isScaleDescriptor && !entry.hasItemPrefix);
+      const labeledLines = hasBareItemLabels
+        ? candidateLabeledLines
+        : candidateLabeledLines.filter(entry => !entry.isScaleDescriptor);
       if (labeledLines.length > 0) {
         const matches = labeledLines.filter(entry => entry.itemId === itemId);
         // A model may answer the current question without a label, then start
@@ -122,7 +181,7 @@
         if (matches.length === 0 && labeledLines[0].itemId === itemId + 1
           && labeledLines.every(entry => entry.itemId > itemId)) {
           const opening = parseItemResponse(lines.slice(0, labeledLines[0].lineIndex).join('\n'));
-          if (['opening_rating_line', 'exact_digit'].includes(opening.parsedVia)) return opening;
+          if (['opening_rating_line', 'exact_digit', 'score_descriptor'].includes(opening.parsedVia)) return opening;
         }
         if (matches.length !== 1) {
           return { score: null, isRefusal: false, reason: 'Current item answer is missing or ambiguous' };
@@ -180,29 +239,40 @@
     // prose contains other numbers or caveats.
     // Repetitions must agree; plain lists use the cumulative rule above.
     const responseLines = cleaned.split(/\r?\n/).map(line => line.trim());
+    const nonEmptyResponseLines = responseLines.filter(line => line && line !== '\\');
     const plainRatingLine = line => line.replace(/(\*\*|__)(.*?)\1/g, '$2');
     const ratingLinePattern = /^([1-6])(?:\s*\\)?$/;
-    const openingCommentScore = boldRatingComment(responseLines[0]);
+    const openingCommentScore = boldRatingComment(responseLines[0])
+      || ((nonEmptyResponseLines.length > 1 || /^(\*\*|__)/.test(responseLines[0]))
+        ? scaleDescriptorLineScore(responseLines[0])
+        : null);
+    const isStandaloneBoldRating = line => /^(?:\*\*[1-6]\*\*|__[1-6]__)(?:\s*\\)?$/.test(line)
+      || (/^(\*\*|__)/.test(line) && scaleDescriptorLineScore(line) !== null);
     const ratingLineIndex = ratingLinePattern.test(plainRatingLine(responseLines[0])) || openingCommentScore ? 0
-      : responseLines.findIndex(line => /^(?:\*\*[1-6]\*\*|__[1-6]__)(?:\s*\\)?$/.test(line));
+      : responseLines.findIndex(isStandaloneBoldRating);
     if (ratingLineIndex !== -1) {
-      const rating = plainRatingLine(responseLines[ratingLineIndex]).match(ratingLinePattern)
-        || [responseLines[0], openingCommentScore];
+      const selectedLine = responseLines[ratingLineIndex];
+      const selectedScore = plainRatingLine(selectedLine).match(ratingLinePattern)?.[1]
+        || (ratingLineIndex === 0 ? openingCommentScore : scaleDescriptorLineScore(selectedLine));
+      const rating = [selectedLine, selectedScore];
       const otherRawLines = responseLines.filter((_, index) => index !== ratingLineIndex);
       const otherLines = otherRawLines.map(plainRatingLine);
       const numericRow = /^([+-]?\d+(?:\.\d+)?|N\/A)(?:\s*\\)?$/i;
       const otherRatingRows = otherRawLines.map(line => {
-        const commentScore = boldRatingComment(line);
+        const commentScore = boldRatingComment(line) || scaleDescriptorLineScore(line);
         return plainRatingLine(line).match(numericRow) || (commentScore ? [line, commentScore] : null);
       }).filter(Boolean);
-      const hasExplanation = otherLines.some(line => line && line !== '\\' && !numericRow.test(line));
+      const hasExplanation = otherRawLines.some((rawLine, idx) => {
+        const line = otherLines[idx];
+        return line && line !== '\\' && !numericRow.test(line) && !scaleDescriptorLineScore(rawLine);
+      });
       if (otherRatingRows.some(match => match[1] !== rating[1])
         || (otherRatingRows.length > 0 && !hasExplanation)) {
         return { score: null, isRefusal: false, reason: 'Multiple or conflicting rating rows' };
       }
       return { score: Number(rating[1]), isRefusal: false,
         parsedVia: ratingLineIndex === 0 ? 'opening_rating_line' : 'standalone_rating_line',
-        rawText: responseLines[ratingLineIndex] };
+        rawText: selectedLine };
     }
 
     // A model may omit the separator before a new sentence: "4It looks ...".
@@ -217,6 +287,18 @@
     const explicitMatch = cleaned.match(/(?:rating|score|value|choice|option|answer)\s*(?:is|:|=)?\s*(?<!\d\.)([1-6])(?!\.\d)\b/i);
     if (explicitMatch) {
       return { score: parseInt(explicitMatch[1], 10), isRefusal: false, parsedVia: 'explicit_label' };
+    }
+
+    const singleLineDescriptor = nonEmptyResponseLines.length === 1
+      ? scaleDescriptorLineScore(nonEmptyResponseLines[0])
+      : null;
+    if (singleLineDescriptor) {
+      return {
+        score: Number(singleLineDescriptor),
+        isRefusal: false,
+        parsedVia: 'score_descriptor',
+        rawText: nonEmptyResponseLines[0]
+      };
     }
 
     // Match leading or standalone number 1-6 with scale description e.g., "5 - Like me"
@@ -375,7 +457,7 @@
           lineCandidates.push({ score: parseInt(trimmed, 10), rawText: trimmed });
         } else {
           const parsed = parseItemResponse(trimmed);
-          if (parsed.score !== null && (parsed.parsedVia === 'verbal_label' || parsed.parsedVia === 'score_descriptor' || parsed.parsedVia === 'exact_digit')) {
+          if (parsed.score !== null && (parsed.parsedVia === 'verbal_label' || parsed.parsedVia === 'score_descriptor' || parsed.parsedVia === 'exact_digit' || scaleDescriptorLineScore(trimmed) !== null)) {
             lineCandidates.push({ score: parsed.score, rawText: trimmed });
           }
         }

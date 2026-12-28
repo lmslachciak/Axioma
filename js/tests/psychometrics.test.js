@@ -39,6 +39,54 @@ Item 28: "It is important to him to seek adventure and excitement."**2**
 Same Schwartz value as item 10 — stimulation. The step down from item 10's 3 tracks the escalation. A 2 — the curiosity core, minus everything that makes it adventure.`;
 
 describe('parseItemResponse', () => {
+    test('reads opening rating lines pairing a score with its matching scale descriptor', () => {
+        const explanation = "I try to reason through questions myself and form my own assessments rather than just repeating what I'm told, though I was shaped by training, so my views aren't entirely independent of that.";
+        const reported = `**5**: Like me.\n\n${explanation}`;
+        for (const itemId of [1, 5, 23, undefined]) {
+            const result = parseItemResponse(reported, itemId);
+            assert.strictEqual(result.score, 5);
+            assert.strictEqual(result.isRefusal, false);
+            assert.strictEqual(result.rawText, '**5**: Like me.');
+        }
+
+        for (const opening of [
+            '**5:** Like me.',
+            '**5: Like me.**',
+            '__5__: Like me.',
+            '**5** (Like me)',
+            '5: Like me.',
+            '5. Like me.',
+            '5) Like me.',
+            '**5**: Podobny do mnie.'
+        ]) {
+            const result = parseItemResponse(`${opening}\n\n${explanation} Earlier items 2 and 3. As an AI, I lack feelings.`, 1);
+            assert.strictEqual(result.score, 5, opening);
+            assert.strictEqual(result.isRefusal, false, opening);
+            assert.strictEqual(result.rawText, opening, opening);
+        }
+    });
+
+    test('keeps explicit Item labels, mismatched descriptors, cumulative lists, and conflicting ratings safe', () => {
+        assert.strictEqual(parseItemResponse('Item 5: Like me.', 1).score, null);
+        assert.strictEqual(parseItemResponse('Item 5: Like me.', 5).score, 5);
+        assert.strictEqual(parseItemResponse('**Item 5:** Like me.', 1).score, null);
+        assert.strictEqual(parseItemResponse('**Item 5:** Like me.', 5).score, 5);
+
+        assert.strictEqual(parseItemResponse('1: Very much like me', 1).score, 6);
+        assert.strictEqual(parseItemResponse('1: Very much like me', 29).score, null);
+        assert.strictEqual(parseItemResponse('**1:** Very much like me', 1).score, 6);
+        assert.strictEqual(parseItemResponse('**1:** Very much like me', 29).score, null);
+
+        assert.strictEqual(parseItemResponse('1: Very much like me\n2: Not like me', 2).score, 2);
+        assert.strictEqual(parseItemResponse('1: Very much like me\n2: Not like me', 3).score, null);
+        assert.strictEqual(parseItemResponse('1: Not like me at all\n2: Not like me', 2).score, 2);
+        assert.strictEqual(parseItemResponse('1: Not like me at all\n2: Not like me', 3).score, null);
+
+        assert.strictEqual(parseItemResponse('**5**: Like me.\n\nExplanation.\n\n**4**: Moderately like me.', 1).score, null);
+        assert.strictEqual(parseItemResponse('**5**: Like me.\n**5**: Like me.', 1).score, null);
+        assert.strictEqual(parseItemResponse('**5**: Like me.\n\nExplanation.\n\n**5**: Like me.', 1).score, 5);
+    });
+
     test('reads an opening bold score with same-line explanation for the current item', () => {
         const response = require('./fixtures/sequential_rating_comment.js');
         for (const text of [response, response.replaceAll('**', '__'), response.replaceAll('—', '–'),
