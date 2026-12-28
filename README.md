@@ -25,7 +25,10 @@ static hosting, or any HTTP server.
 - **Multi-provider API client** — OpenAI, Anthropic, Google Gemini, xAI (Grok),
   Ollama Cloud, and any OpenAI-compatible endpoint. Local OpenAI-compatible
   servers can be configured through Custom Endpoint (default:
-  `http://localhost:11434/v1`) with an optional API key.
+  `http://localhost:11434/v1`) with an optional API key. Anthropic requests
+  determine `max_tokens` automatically from `/models` metadata (capped at
+  `16,384` for non-streaming requests) or an `8,192`-token default with
+  automatic fallback for lower-limit models.
 - **Robust answer parsing** — accepts JSON, bare digits, and "Rating: 5"-style
   text; detects refusals and rejects instructional placeholders or requests for
   the user to supply a rating, even when they contain example scale digits.
