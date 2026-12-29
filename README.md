@@ -118,6 +118,7 @@ static hosting, or any HTTP server.
 | `js/app.js` | UI, charts, persistence |
 | `js/version.js` | Central version constant |
 | `js/tests/` | Unit tests (`node:test`) |
+| `scripts/valid-response-rates.js` | Read-only CLI summary of 5-run, 57-item valid-response rates from XLSX exports |
 
 ## Getting started
 
@@ -222,6 +223,41 @@ prediction or statistical comparison metrics are calculated.
 
 Stop cancels the active request and queued retries. Completed iterations remain
 in the session; an interrupted iteration is not saved as a completed result.
+
+## Valid-response rates
+
+To calculate valid-response rates and 90% model-retention screening from exported
+XLSX workbooks:
+
+```bash
+node scripts/valid-response-rates.js
+# Optional directory containing one subdirectory per evaluated model/run set:
+node scripts/valid-response-rates.js "path/to/results"
+# PowerShell example for paths with spaces (omit any trailing backslash in double quotes):
+node scripts/valid-response-rates.js 'C:\Results\Model selection'
+```
+
+The script defaults to `results2`, uses the bundled SheetJS library (no
+`npm install` required), and prints a Markdown table of counts and percentages
+for sequential administration with history and batch mode without modifying any
+files.
+
+Workbooks are grouped by immediate subdirectory name:
+
+- Each populated subdirectory must contain one `sequential` workbook (with
+  conversation history enabled) and one `batch` workbook for the same
+  `Requested Model`, each containing five baseline runs of 57 items (`285` items
+  per mode).
+- Multiple subdirectories for the same `Requested Model` (such as
+  `claude-haiku-5-5` and `claude-haiku-5-5-run-2`) are listed as separate rows
+  labeled by subfolder name, while unique models use their normalized
+  `Requested Model` identifier.
+- A response is valid when its persisted `Score` is an integer from `1` to `6`;
+  missing ratings remain invalid and raw responses are not reparsed.
+- Counts are verified against `Session Summary`; mixed models, duplicate mode
+  workbooks within a subfolder, or incomplete runs fail fast, and entries
+  reaching at least `90%` unrounded valid responses in both modes are marked
+  `Retained: Yes`.
 
 ## Testing
 

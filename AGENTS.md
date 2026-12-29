@@ -2,11 +2,17 @@
 
 ## Versioning pull requests
 
-When preparing a pull request, increase the application version in
-`js/version.js` using the `vX.Y.Z` format. The leading `v` is required.
+When preparing a pull request that changes the Axioma application itself (such
+as `index.html`, `css/`, `js/` application modules, or `vendor/`), increase the
+application version in `js/version.js` using the `vX.Y.Z` format. The leading
+`v` is required.
 
-- Increment `z` for a minor change, such as a bug fix, cleanup, documentation
-  update, or other backward-compatible adjustment.
+- Do not bump `js/version.js` when a pull request makes no changes to the
+  application itself (for example, standalone helper scripts in `scripts/`,
+  documentation, `AGENTS.md`, tests-only updates, or CI/repository tooling), so
+  merging does not trigger an unnecessary application release.
+- Increment `z` for a minor application change, such as a bug fix, cleanup, UI
+  copy tweak, or other backward-compatible adjustment.
 - Increment `y` for a big change, such as a substantial new feature or a
   significant backward-compatible expansion.
 - Increment `x` only for a breaking or incompatible release.
@@ -18,8 +24,9 @@ Examples:
 - Big change: `v1.2.3` becomes `v1.3.0`.
 - Breaking change: `v1.2.3` becomes `v2.0.0`.
 
-Update the version exactly once per pull request, after the appropriate change
-size is known. Include the version change in the pull request branch.
+When an application version bump applies, update the version exactly once per
+pull request, after the appropriate change size is known, and include the
+version change in the pull request branch.
 
 ## Automated GitHub releases
 
